@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>거래처 지도 관리 (네이버맵)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; display: flex; height: 100vh; overflow: hidden; background: #f8fafc; }
+    #sidebar { width: 340px; background: #fff; border-right: 1px solid #e2e8f0; display: flex; flex-direction: column; padding: 14px; gap: 10px; overflow-y: auto; }
+    #map { flex: 1; height: 100%; background: #eef2f6; }
+    h1 { font-size: 16px; color: #0f172a; }
+    .box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .box label { font-size: 12px; font-weight: 600; color: #334155; }
+    input, select, button { font-size: 13px; padding: 7px 9px; border-radius: 6px; border: 1px solid #cbd5e1; }
+    button { background: #2563eb; color: #fff; border: none; cursor: pointer; font-weight: 600; }
+    button.secondary { background: #475569; }
+    button.danger { background: #dc2626; padding: 4px 8px; font-size: 11px; }
+    .pin-item { border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px; background: #fff; display: flex; flex-direction: column; gap: 3px; }
+    .pin-top { display: flex; justify-content: space-between; align-items: center; }
+    .pin-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    .pin-sub { font-size: 11px; color: #475569; }
+    .row { display: flex; gap: 6px; }
+    .row > * { flex: 1; }
+    #pin-list { display: flex; flex-direction: column; gap: 6px; }
+    .notice { font-size: 11px; color: #64748b; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div id="sidebar">
+    <h1>거래처 지도 관리</h1>
+
+    <div class="box">
+      <label>네이버 지도 Client ID (NCP)</label>
+      <div class="row">
+        <input id="clientIdInput" type="text" placeholder="발급받은 Client ID 입력" />
+        <button style="flex:0 0 64px;" onclick="saveClientId()">적용</button>
+      </div>
+      <div class="notice">NCP 콘솔 Web 서비스 URL에 현재 사이트 도메인을 등록해야 지도가 표시됩니다.</div>
+    </div>
+
+    <div class="box">
+      <label>새 거점 추가 (주소 자동 변환)</label>
+      <input id="nameInput" type="text" placeholder="업체명 (예: (주)OOO)" />
+      <input id="addrInput" type="text" placeholder="도로명/지번 주소" />
+      <input id="phoneInput" type="text" placeholder="연락처 (선택)" />
+      <div class="row">
+        <input id="memoInput" type="text" placeholder="메모 (선택)" />
+        <input id="colorInput" type="color" value="#2563eb" style="flex:0 0 42px; padding:2px;" />
+      </div>
+      <button onclick="addPinByAddress()">주소 검색 후 핀 추가</button>
+    </div>
+
+    <div class="row">
+      <button class="secondary" onclick="exportJSON()">JSON 백업</button>
+      <button class="secondary" onclick="document.getElementById('importFile').click()">불러오기</button>
+      <input id="importFile" type="file" accept=".json" style="display:none" onchange="importJSON(event)" />
+    </div>
+
+    <div id="pin-list"></div>
+  </div>
+
+  <div id="map"></div>
+
+  <script>
+    const DEFAULT_PINS = [
+      { id: 1, name: "(주)명인화장품", address: "경기도 김포시 양촌읍 황금로 323번길 3", phone: "031-976-7918", memo: "", color: "#2563eb", lat: 37.6248, lng: 126.6258 },
+      { id: 2, name: "동방플라스틱", address: "경기도 김포시 양촌읍 황금3로 61", phone: "", memo: "", color: "#1e293b", lat: 37.6215, lng: 126.6315 }
+    ];
+
+    let pins = JSON.parse(localStorage.getItem("naver_pins_v1") || "null") || DEFAULT_PINS;
+    let map = null;
+    let markers = [];
+    let infoWindow = null;
+
+    function savePins() {
+      localStorage.setItem("naver_pins_v1", JSON.stringify(pins));
+    }
+
+    function saveClientId() {
+      const id = document.getElementById("clientIdInput").value.trim();
+      if (!id) return alert("Client ID를 입력해 주세요.");
+      localStorage.setItem("naver_ncp_client_id", id);
+      location.reload();
+    }
+
+    function loadNaverSDK(clientId) {
+      const script = document.createElement("script");
+      script.src = `https://oapi.map.naver.com/openapi/v3/maps.js?ncpClientId=${encodeURIComponent(clientId)}&submodules=geocoder`;
+      script.onload = initMap;
+      script.onerror = () => alert("네이버 지도 스크립트 로드에 실패했습니다. Client ID와 Web 서비스 URL 등록을 확인해 주세요.");
+      document.head.appendChild(script);
+    }
+
+    function initMap() {
+      map = new naver.maps.Map("map", {
+        center: new naver.maps.LatLng(37.6232, 126.6285),
+        zoom: 15,
+        mapTypeControl: true
+      });
+      infoWindow = new naver.maps.InfoWindow({ anchorSkew: true });
+      renderMarkers();
+    }
+
+    function makeIcon(color) {
+      return {
+        content: `<div style="width:18px;height:18px;border-radius:50%;background:${color};border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);"></div>`,
+        anchor: new naver.maps.Point(9, 9)
+      };
+    }
+
+    function renderMarkers() {
+      markers.forEach(m => m.setMap(null));
+      markers = [];
+      if (!map) return;
+
+      pins.forEach(pin => {
+        const marker = new naver.maps.Marker({
+          position: new naver.maps.LatLng(pin.lat, pin.lng),
+          map,
+          draggable: true,
+          icon: makeIcon(pin.color)
+        });
+
+        const html = `
+          <div style="padding:8px 10px;font-size:12px;line-height:1.45;min-width:170px;">
+            <strong style="color:#0f172a;">${pin.name}</strong><br/>
+            <span style="color:#334155;">${pin.address}</span>
+            ${pin.phone ? `<br/>📞 ${pin.phone}` : ""}
+            ${pin.memo ? `<br/>📝 ${pin.memo}` : ""}
+          </div>`;
+
+        naver.maps.Event.addListener(marker, "mouseover", () => {
+          infoWindow.setContent(html);
+          infoWindow.open(map, marker);
+        });
+        naver.maps.Event.addListener(marker, "mouseout", () => infoWindow.close());
+        naver.maps.Event.addListener(marker, "dragend", () => {
+          const pos = marker.getPosition();
+          pin.lat = pos.lat();
+          pin.lng = pos.lng();
+          savePins();
+        });
+
+        markers.push(marker);
+      });
+    }
+
+    function renderList() {
+      const list = document.getElementById("pin-list");
+      list.innerHTML = "";
+      pins.forEach(pin => {
+        const el = document.createElement("div");
+        el.className = "pin-item";
+        el.innerHTML = `
+          <div class="pin-top">
+            <div class="pin-title" onclick="focusPin(${pin.lat}, ${pin.lng})">
+              <span class="dot" style="background:${pin.color}"></span>${pin.name}
+            </div>
+            <button class="danger" onclick="deletePin(${pin.id})">삭제</button>
+          </div>
+          <div class="pin-sub">${pin.address}</div>
+          ${pin.phone ? `<div class="pin-sub">📞 ${pin.phone}</div>` : ""}
+        `;
+        list.appendChild(el);
+      });
+    }
+
+    function focusPin(lat, lng) {
+      if (!map) return;
+      map.panTo(new naver.maps.LatLng(lat, lng));
+      map.setZoom(17);
+    }
+
+    function deletePin(id) {
+      pins = pins.filter(p => p.id !== id);
+      savePins();
+      renderList();
+      renderMarkers();
+    }
+
+    function addPinByAddress() {
+      const name = document.getElementById("nameInput").value.trim();
+      const address = document.getElementById("addrInput").value.trim();
+      const phone = document.getElementById("phoneInput").value.trim();
+      const memo = document.getElementById("memoInput").value.trim();
+      const color = document.getElementById("colorInput").value;
+      if (!name || !address) return alert("업체명과 주소는 필수입니다.");
+      if (!map || !naver.maps.Service) return alert("먼저 네이버 지도 Client ID를 적용해 주세요.");
+
+      naver.maps.Service.geocode({ query: address }, (status, res) => {
+        if (status !== naver.maps.Service.Status.OK || !res.v2.addresses.length) {
+          return alert("주소를 찾지 못했습니다. 도로명 주소를 확인해 주세요.");
+        }
+        const { x, y } = res.v2.addresses[0];
+        pins.push({ id: Date.now(), name, address, phone, memo, color, lat: parseFloat(y), lng: parseFloat(x) });
+        savePins();
+        renderList();
+        renderMarkers();
+        focusPin(parseFloat(y), parseFloat(x));
+        document.getElementById("nameInput").value = "";
+        document.getElementById("addrInput").value = "";
+        document.getElementById("phoneInput").value = "";
+        document.getElementById("memoInput").value = "";
+      });
+    }
+
+    function exportJSON() {
+      const blob = new Blob([JSON.stringify(pins, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "naver_pins_backup.json";
+      a.click();
+    }
+
+    function importJSON(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          pins = JSON.parse(reader.result);
+          savePins();
+          renderList();
+          renderMarkers();
+        } catch { alert("올바른 JSON 파일이 아닙니다."); }
+      };
+      reader.readAsText(file);
+    }
+
+    renderList();
+    const savedId = localStorage.getItem("naver_ncp_client_id");
+    if (savedId) {
+      document.getElementById("clientIdInput").value = savedId;
+      loadNaverSDK(savedId);
+    }
+  </script>
+</body>
+</html>
